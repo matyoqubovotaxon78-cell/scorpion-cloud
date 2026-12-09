@@ -1,10 +1,12 @@
 import os
 import json
 import html
+import hashlib
+from email.parser import BytesParser
+from email.policy import default
 import boto3
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, unquote
-import cgi
 
 # Environment o'zgaruvchilari
 B2_KEY_ID = os.environ.get("B2_KEY_ID", "").strip()
@@ -45,6 +47,27 @@ def get_credentials(s3=None):
 def save_credentials(s3, new_user, new_pass):
     payload = json.dumps({"username": new_user, "password": new_pass}).encode("utf-8")
     s3.put_object(Bucket=B2_BUCKET, Key=CREDS_KEY, Body=payload, ContentType="application/json")
+
+
+def session_token(user, pwd):
+    return hashlib.sha256(f"scorpion_vault:{user}:{pwd}".encode("utf-8")).hexdigest()
+
+
+def parse_multipart_files(headers, body_bytes, field_name):
+    content_type = headers.get("Content-Type", "")
+    if not content_type or "multipart/form-data" not in content_type:
+        return []
+    raw_msg = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8") + body_bytes
+    msg = BytesParser(policy=default).parsebytes(raw_msg)
+    results = []
+    for part in msg.iter_parts():
+        if part.get_content_disposition() == "form-data":
+            name = part.get_param("name", header="content-disposition")
+            filename = part.get_filename()
+            if name == field_name and filename:
+                payload = part.get_payload(decode=True) or b""
+                results.append((os.path.basename(filename), payload))
+    return results
 
 
 def format_size(size):
@@ -941,7 +964,8 @@ class Handler(BaseHTTPRequestHandler):
     def is_auth(self):
         cookie = self.headers.get("Cookie", "")
         cur_user, cur_pass = get_credentials()
-        return f"scorpion_auth={cur_user}:{cur_pass}" in cookie
+        expected = session_token(cur_user, cur_pass)
+        return f"scorpion_auth={expected}" in cookie
 
     def send_html(self, content, status=200, extra_headers=None):
         data = content.encode("utf-8")
@@ -973,17 +997,20 @@ class Handler(BaseHTTPRequestHandler):
         self.send_html(render_dashboard())
 
     def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body_bytes = self.rfile.read(length) if length > 0 else b""
+
         if self.path == "/login":
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length).decode("utf-8", errors="ignore")
+            body = body_bytes.decode("utf-8", errors="ignore")
             params = parse_qs(body)
             user = params.get("username", [""])[0].strip()
             pwd = params.get("password", [""])[0].strip()
             cur_user, cur_pass = get_credentials()
             if user == cur_user and pwd == cur_pass:
+                tok = session_token(cur_user, cur_pass)
                 self.redirect(
                     "/",
-                    {"Set-Cookie": f"scorpion_auth={cur_user}:{cur_pass}; Path=/; HttpOnly"},
+                    {"Set-Cookie": f"scorpion_auth={tok}; Path=/; HttpOnly"},
                 )
             else:
                 err = '<div class="error-msg">[ ACCESS DENIED ] Login yoki parol noto\'g\'ri!</div>'
@@ -995,8 +1022,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/credentials":
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length).decode("utf-8", errors="ignore")
+            body = body_bytes.decode("utf-8", errors="ignore")
             params = parse_qs(body)
             new_user = params.get("new_username", [""])[0].strip()
             new_pass = params.get("new_password", [""])[0].strip()
@@ -1006,9 +1032,10 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 s3 = get_s3()
                 save_credentials(s3, new_user, new_pass)
+                tok = session_token(new_user, new_pass)
                 self.send_html(
                     render_dashboard(info_text=f"Yangi login ({new_user}) va parol saqlandi!"),
-                    extra_headers={"Set-Cookie": f"scorpion_auth={new_user}:{new_pass}; Path=/; HttpOnly"},
+                    extra_headers={"Set-Cookie": f"scorpion_auth={tok}; Path=/; HttpOnly"},
                 )
             except Exception as e:
                 self.send_html(render_dashboard(error_text=f"Saqlashda xato: {html.escape(str(e))}"))
@@ -1016,14 +1043,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/avatar":
             try:
-                form = cgi.FieldStorage(
-                    fp=self.rfile,
-                    headers=self.headers,
-                    environ={"REQUEST_METHOD": "POST", "CONTENT_TYPE": self.headers["Content-Type"]},
-                )
-                item = form["avatar"] if "avatar" in form else None
-                if item and item.filename:
-                    ext = os.path.splitext(item.filename)[1].lower()
+                items = parse_multipart_files(self.headers, body_bytes, "avatar")
+                if items:
+                    fname, file_bytes = items[0]
+                    ext = os.path.splitext(fname)[1].lower()
                     if ext not in (".jpg", ".jpeg", ".png", ".gif", ".webp"):
                         ext = ".jpg"
                     s3 = get_s3()
@@ -1031,7 +1054,7 @@ class Handler(BaseHTTPRequestHandler):
                     for obj in resp.get("Contents", []):
                         s3.delete_object(Bucket=B2_BUCKET, Key=obj["Key"])
                     avatar_key = f"{AVATAR_PREFIX}{ext}"
-                    s3.upload_fileobj(item.file, B2_BUCKET, avatar_key)
+                    s3.put_object(Bucket=B2_BUCKET, Key=avatar_key, Body=file_bytes)
                     self.send_html(render_dashboard(info_text="Profil rasmi muvaffaqiyatli yangilandi!"))
                 else:
                     self.send_html(render_dashboard(error_text="Rasm tanlanmadi."))
@@ -1041,29 +1064,20 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/upload":
             try:
-                form = cgi.FieldStorage(
-                    fp=self.rfile,
-                    headers=self.headers,
-                    environ={"REQUEST_METHOD": "POST", "CONTENT_TYPE": self.headers["Content-Type"]},
-                )
-                items = form["file"]
-                if not isinstance(items, list):
-                    items = [items]
+                items = parse_multipart_files(self.headers, body_bytes, "file")
                 s3 = get_s3()
-                for item in items:
-                    if item.filename:
-                        fname = os.path.basename(item.filename)
+                for fname, file_bytes in items:
+                    if fname:
                         if fname.startswith(AVATAR_PREFIX) or fname == CREDS_KEY:
                             fname = "file_" + fname
-                        s3.upload_fileobj(item.file, B2_BUCKET, fname)
+                        s3.put_object(Bucket=B2_BUCKET, Key=fname, Body=file_bytes)
                 self.redirect("/")
             except Exception as e:
                 self.send_html(render_dashboard(error_text=f"Yuklash xatosi: {html.escape(str(e))}"))
             return
 
         if self.path == "/delete":
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length).decode("utf-8", errors="ignore")
+            body = body_bytes.decode("utf-8", errors="ignore")
             params = parse_qs(body)
             key = unquote(params.get("key", [""])[0])
             try:
